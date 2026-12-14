@@ -17,6 +17,9 @@
 package org.springframework.web.servlet.resource;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -27,6 +30,7 @@ import javax.servlet.http.HttpServletResponse;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -37,6 +41,7 @@ import org.springframework.core.io.UrlResource;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.util.DigestUtils;
 import org.springframework.util.StringUtils;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.accept.ContentNegotiationManager;
@@ -376,6 +381,67 @@ public class ResourceHttpRequestHandlerTests {
 		handler.afterPropertiesSet();
 
 		testInvalidPath(requestPath, handler);
+	}
+
+	@Test  // CVE-2026-41843
+	public void testInvalidPathWithCaseInsensitiveProtectedDirectory() throws Exception {
+		// Use mock ResourceResolver: i.e. we're only testing upfront validations...
+
+		Resource resource = mock(Resource.class);
+		given(resource.getFilename()).willThrow(new AssertionError("Resource should not be resolved"));
+		given(resource.getInputStream()).willThrow(new AssertionError("Resource should not be resolved"));
+		ResourceResolver resolver = mock(ResourceResolver.class);
+		given(resolver.resolveResource(any(), any(), any(), any())).willReturn(resource);
+
+		ResourceHttpRequestHandler handler = new ResourceHttpRequestHandler();
+		handler.setLocations(Collections.singletonList(new ClassPathResource("test/", getClass())));
+		handler.setResourceResolvers(Collections.singletonList(resolver));
+		handler.setServletContext(new TestServletContext());
+		handler.afterPropertiesSet();
+
+		// On case-insensitive file systems these reach the same files as "WEB-INF" / "META-INF"
+		testInvalidPath("web-inf/web.xml", handler);
+		testInvalidPath("/web-inf/web.xml", handler);
+		testInvalidPath("Web-Inf/web.xml", handler);
+		testInvalidPath("meta-inf/MANIFEST.MF", handler);
+		testInvalidPath("/Meta-Inf/MANIFEST.MF", handler);
+
+		// ... and encoded variants
+		testInvalidPath("%77eb-inf/web.xml", handler);
+		testInvalidPath("%6Deta-inf/MANIFEST.MF", handler);
+	}
+
+	@Test  // CVE-2026-41842, CVE-2026-41843
+	public void versionedResourceDoesNotExposeProtectedDirectory(@TempDir Path tempDir) throws Exception {
+		Path locationDir = Files.createDirectory(tempDir.resolve("static"));
+		byte[] css = "h1 { color:red; }".getBytes(StandardCharsets.UTF_8);
+		Files.write(locationDir.resolve("foo.css"), css);
+		Path webInfDir = Files.createDirectory(locationDir.resolve("WEB-INF"));
+		byte[] content = "<web-app/>".getBytes(StandardCharsets.UTF_8);
+		Files.write(webInfDir.resolve("web.xml"), content);
+		String hash = DigestUtils.md5DigestAsHex(content);
+
+		VersionResourceResolver versionResolver = new VersionResourceResolver();
+		versionResolver.addContentVersionStrategy("/**");
+
+		ResourceHttpRequestHandler handler = new ResourceHttpRequestHandler();
+		handler.setLocations(Collections.singletonList(
+				new FileSystemResource(locationDir.toFile().getAbsolutePath() + "/")));
+		handler.setResourceResolvers(Arrays.asList(versionResolver, new PathResourceResolver()));
+		handler.setServletContext(new TestServletContext());
+		handler.afterPropertiesSet();
+
+		// A legitimately versioned resource is still served
+		this.request.setAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE,
+				"foo-" + DigestUtils.md5DigestAsHex(css) + ".css");
+		this.response = new MockHttpServletResponse();
+		handler.handleRequest(this.request, this.response);
+		assertThat(this.response.getStatus()).isEqualTo(200);
+		assertThat(this.response.getContentAsByteArray()).isEqualTo(css);
+
+		// Removing every occurrence of "-{hash}" would turn these into "WEB-INF/web.xml"
+		testInvalidPath("WEB-" + hash + "-INF/web-" + hash + ".xml", handler);
+		testInvalidPath("/WEB-" + hash + "-INF/web-" + hash + ".xml", handler);
 	}
 
 	private void testInvalidPath(String requestPath, ResourceHttpRequestHandler handler) throws Exception {

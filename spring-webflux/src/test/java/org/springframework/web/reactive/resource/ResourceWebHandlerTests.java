@@ -17,6 +17,8 @@
 package org.springframework.web.reactive.resource;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -27,6 +29,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
@@ -46,6 +49,7 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.server.PathContainer;
+import org.springframework.util.DigestUtils;
 import org.springframework.util.StringUtils;
 import org.springframework.web.reactive.HandlerMapping;
 import org.springframework.web.server.MethodNotAllowedException;
@@ -330,6 +334,63 @@ public class ResourceWebHandlerTests {
 		handler.afterPropertiesSet();
 
 		testInvalidPath(requestPath, handler);
+	}
+
+	@Test  // CVE-2026-41843
+	public void testInvalidPathWithCaseInsensitiveProtectedDirectory() throws Exception {
+		// Use mock ResourceResolver: i.e. we're only testing upfront validations...
+
+		Resource resource = mock(Resource.class);
+		given(resource.getFilename()).willThrow(new AssertionError("Resource should not be resolved"));
+		given(resource.getInputStream()).willThrow(new AssertionError("Resource should not be resolved"));
+		ResourceResolver resolver = mock(ResourceResolver.class);
+		given(resolver.resolveResource(any(), any(), any(), any())).willReturn(Mono.just(resource));
+
+		ResourceWebHandler handler = new ResourceWebHandler();
+		handler.setLocations(Collections.singletonList(new ClassPathResource("test/", getClass())));
+		handler.setResourceResolvers(Collections.singletonList(resolver));
+		handler.afterPropertiesSet();
+
+		// On case-insensitive file systems these reach the same files as "WEB-INF" / "META-INF"
+		testInvalidPath("web-inf/web.xml", handler);
+		testInvalidPath("/web-inf/web.xml", handler);
+		testInvalidPath("Web-Inf/web.xml", handler);
+		testInvalidPath("meta-inf/MANIFEST.MF", handler);
+		testInvalidPath("/Meta-Inf/MANIFEST.MF", handler);
+
+		// ... and encoded variants
+		testInvalidPath("%77eb-inf/web.xml", handler);
+		testInvalidPath("%6Deta-inf/MANIFEST.MF", handler);
+	}
+
+	@Test  // CVE-2026-41842, CVE-2026-41843
+	public void versionedResourceDoesNotExposeProtectedDirectory(@TempDir Path tempDir) throws Exception {
+		Path locationDir = Files.createDirectory(tempDir.resolve("static"));
+		byte[] css = "h1 { color:red; }".getBytes(UTF_8);
+		Files.write(locationDir.resolve("foo.css"), css);
+		Path webInfDir = Files.createDirectory(locationDir.resolve("WEB-INF"));
+		byte[] content = "<web-app/>".getBytes(UTF_8);
+		Files.write(webInfDir.resolve("web.xml"), content);
+		String hash = DigestUtils.md5DigestAsHex(content);
+
+		VersionResourceResolver versionResolver = new VersionResourceResolver();
+		versionResolver.addContentVersionStrategy("/**");
+
+		ResourceWebHandler handler = new ResourceWebHandler();
+		handler.setLocations(Collections.singletonList(
+				new FileSystemResource(locationDir.toFile().getAbsolutePath() + "/")));
+		handler.setResourceResolvers(Arrays.asList(versionResolver, new PathResourceResolver()));
+		handler.afterPropertiesSet();
+
+		// A legitimately versioned resource is still served
+		MockServerWebExchange exchange = MockServerWebExchange.from(MockServerHttpRequest.get(""));
+		setPathWithinHandlerMapping(exchange, "foo-" + DigestUtils.md5DigestAsHex(css) + ".css");
+		handler.handle(exchange).block(TIMEOUT);
+		assertResponseBody(exchange, "h1 { color:red; }");
+
+		// Removing every occurrence of "-{hash}" would turn these into "WEB-INF/web.xml"
+		testInvalidPath("WEB-" + hash + "-INF/web-" + hash + ".xml", handler);
+		testInvalidPath("/WEB-" + hash + "-INF/web-" + hash + ".xml", handler);
 	}
 
 	private void testInvalidPath(String requestPath, ResourceWebHandler handler) {
